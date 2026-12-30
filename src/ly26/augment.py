@@ -69,6 +69,7 @@ def copy_paste(
     flip_prob: float = 0.5,
     scale_range: tuple[float, float] = (0.8, 1.25),
     smallest_first: bool = False,
+    shared_boxes: bool = False,
     moved: float = 10.0,
     min_left: int = 300,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Polygons, int]:
@@ -81,6 +82,8 @@ def copy_paste(
 
     The donor is mirrored, resized and placed as a whole, so its objects keep their arrangement.
     `smallest_first` pastes the objects with the smallest boxes instead of random ones.
+    With `shared_boxes`, annotations of the donor with exactly the same box are the labels of one
+    object: all of them are pasted, or none.
 
     An old box follows what is left of its object on every side that is off by more than `moved`
     pixels. The object goes if nothing is left, or if a side is off and at most `min_left` pixels
@@ -98,6 +101,9 @@ def copy_paste(
         chosen = sorted(candidates, key=lambda i: sizes[i])[:count]
     else:
         chosen = rng.sample(candidates, count)
+    if shared_boxes and chosen:
+        same = (donor_boxes[:, None] == donor_boxes[chosen]).all(axis=2).any(axis=1)
+        chosen += [i for i in candidates if same[i] and i not in chosen]
 
     mirror = rng.random() < flip_prob
     scale = rng.uniform(*scale_range)

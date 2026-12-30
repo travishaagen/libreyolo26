@@ -22,6 +22,7 @@ signed_ltrb: true
 
 # Losses
 l1_weight: 0.75
+multi_label: false  # true: annotations with exactly the same box are one object with several labels
 
 # Training
 epochs: 50

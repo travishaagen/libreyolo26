@@ -171,6 +171,7 @@ KNOWN_KEYS = {
     "vfl_gamma",
     "l1_weight",
     "small_p3_conflict",
+    "multi_label",
     "small_box_boost",
     "nwd_weight",
     "tal_alpha",
@@ -235,6 +236,7 @@ BOOL_FLAGS = {
     "no_aug_disable_hflip": "--no-aug-disable-hflip",
     "keep_multiscale_after_close": "--keep-multiscale-after-close",
     "small_p3_conflict": "--small-p3-conflict",
+    "multi_label": "--multi-label",
     "small_cp_priority": "--small-cp-priority",
     "map_o365_head": "--map-o365-head",
 }

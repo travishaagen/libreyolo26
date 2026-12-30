@@ -2280,6 +2280,32 @@ def bbox_nwd_xyxy(
     return torch.exp(-torch.sqrt(w2_sq + eps) / c)
 
 
+def join_shared_boxes(
+    gt_boxes: torch.Tensor,   # [B, M, 4]
+    gt_labels: torch.Tensor,  # [B, M, 1] long
+    gt_mask: torch.Tensor,    # [B, M, 1] bool
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Make annotations of an image with exactly the same box one object with several labels.
+
+    Returns the row [B, M] of each annotation's object, which is its first annotation, the mask [B, M, 1] of
+    those first rows, and the mask [B, M] of annotations that add a label, so without repeated ones.
+    """
+    valid = gt_mask.squeeze(-1)
+    rows = torch.arange(valid.shape[1], device=valid.device)
+    same_box = (gt_boxes[:, :, None] == gt_boxes[:, None]).all(dim=-1) & valid[:, :, None] & valid[:, None]
+    same_label = same_box & (gt_labels == gt_labels.transpose(1, 2))
+    first = same_box * -len(rows) + rows     # the first of the same box is the lowest
+    object_row = torch.where(valid, first.argmin(dim=-1), rows)
+    repeated = (same_label * -len(rows) + rows).argmin(dim=-1) != rows
+    return object_row, (valid & (object_row == rows)).unsqueeze(-1), valid & ~repeated
+
+
+def sum_per_object(values: torch.Tensor, object_row: torch.Tensor, adds_label: torch.Tensor) -> torch.Tensor:
+    """Sum of values [B, M, N] over the labels of each object. Rows that are not an object's first are 0."""
+    rows = object_row[..., None].expand_as(values)
+    return torch.zeros_like(values).scatter_add(1, rows, values * adds_label[..., None])
+
+
 class TaskAlignedAssigner(nn.Module):
     """
     Task-Aligned Label Assignment (TOOD, Feng et al. 2021).
@@ -2321,6 +2347,8 @@ class TaskAlignedAssigner(nn.Module):
         gt_masks: Optional[torch.Tensor] = None,
         img_wh: Optional[Tuple[float, float]] = None,
         mask_prior_weight: float = 0.0,
+        object_row: Optional[torch.Tensor] = None,
+        adds_label: Optional[torch.Tensor] = None,
     ):
         if pred_channel_first:
             bs, _, num_anchors = pred_scores.shape
@@ -2382,6 +2410,10 @@ class TaskAlignedAssigner(nn.Module):
             gt_cls_scores = pred_scores[batch_idx, :, cls_idx].float()  # [B, M, N]
         if pred_is_logits:
             gt_cls_scores = gt_cls_scores.sigmoid()
+        if object_row is not None:
+            # Rank the anchors of an object with several labels by the mean probability of its labels
+            count = sum_per_object(torch.ones_like(gt_cls_scores[..., :1]), object_row, adds_label)
+            gt_cls_scores = sum_per_object(gt_cls_scores, object_row, adds_label) / count.clamp(min=1.0)
 
         valid_gt = gt_mask.squeeze(-1)[:, :, None]  # [B, M, 1]
         has_rescue_for_gt = rescue_mask.any(dim=-1, keepdim=True)  # [B, M, 1]
@@ -2470,6 +2502,8 @@ class TaskAlignedAssigner(nn.Module):
         gt_masks: Optional[torch.Tensor] = None,
         img_wh: Optional[Tuple[float, float]] = None,
         mask_prior_weight: float = 0.0,
+        object_row: Optional[torch.Tensor] = None,  # [B, M] from join_shared_boxes, for several labels per box
+        adds_label: Optional[torch.Tensor] = None,  # [B, M] from join_shared_boxes
     ):
         if pred_channel_first:
             bs, _, num_anchors = pred_scores.shape
@@ -2506,6 +2540,7 @@ class TaskAlignedAssigner(nn.Module):
                 pred_scores, pred_boxes, anchor_xy, gt_labels, gt_boxes, gt_mask,
                 stride_t, is_p3, return_gt_idx, pred_is_logits, pred_channel_first, return_sparse_cls,
                 gt_masks=gt_masks, img_wh=img_wh, mask_prior_weight=mask_prior_weight,
+                object_row=object_row, adds_label=adds_label,
             )
 
         outs = [
@@ -2520,6 +2555,8 @@ class TaskAlignedAssigner(nn.Module):
                 gt_masks=gt_masks[s:s + chunk_bs] if gt_masks is not None else None,
                 img_wh=img_wh,
                 mask_prior_weight=mask_prior_weight,
+                object_row=object_row[s:s + chunk_bs] if object_row is not None else None,
+                adds_label=adds_label[s:s + chunk_bs] if adds_label is not None else None,
             )
             for s in range(0, bs, chunk_bs)
         ]
@@ -2531,7 +2568,10 @@ def _softplus_sum_fp32(p3: torch.Tensor, p4: torch.Tensor, p5: torch.Tensor) -> 
 
 
 class DetectionLoss(nn.Module):
-    """Combined branchless TAL + CIoU + grid-unit L1 + BCE detection loss."""
+    """Combined branchless TAL + CIoU + grid-unit L1 + BCE detection loss.
+
+    With `multi_label`, annotations with exactly the same box are one object. Its anchors learn all of its labels.
+    """
 
     def __init__(
         self,
@@ -2549,10 +2589,13 @@ class DetectionLoss(nn.Module):
         nwd_weight: float = 0.0,
         tal_alpha: float = 0.5,
         tal_beta: float = 6.0,
+        multi_label: bool = False,
     ) -> None:
         super().__init__()
         if cls_loss not in ("bce", "vfl"):
             raise ValueError(f"Unsupported cls_loss={cls_loss!r}; choose 'bce' or 'vfl'.")
+        if multi_label and cls_loss != "bce":
+            raise ValueError("multi_label=True needs cls_loss='bce'.")
         self.num_classes = num_classes
         self.strides = tuple(strides)
         self.box_weight = box_weight
@@ -2567,6 +2610,7 @@ class DetectionLoss(nn.Module):
         self.nwd_weight = float(nwd_weight)
         self.tal_alpha = float(tal_alpha)
         self.tal_beta = float(tal_beta)
+        self.multi_label = bool(multi_label)
         self.assigner = TaskAlignedAssigner(
             topk=10,
             num_classes=num_classes,
@@ -2601,7 +2645,10 @@ class DetectionLoss(nn.Module):
             # sum_{b,n,c} BCE(z, y) === sum_{b,n,c} softplus(z) - sum_{b,n} norm_align * z[target_label]
             # Avoids materializing [B, N, C] FP32 sigmoid & target_scores tensors (~2.5 GB saved at C=365, B=64).
             cls_cat = torch.cat([x.flatten(2) for x in cls_outs], dim=2)  # [B, C, N] in native AMP dtype
-            target_boxes_px, target_labels, norm_align, fg_mask, rescued_mask = self.assigner(
+            object_row = adds_label = None
+            if self.multi_label and gt_labels.shape[1] > 0:
+                object_row, gt_mask, adds_label = join_shared_boxes(gt_boxes, gt_labels, gt_mask)
+            target_boxes_px, target_labels, norm_align, fg_mask, rescued_mask, target_gt = self.assigner(
                 pred_scores=cls_cat.detach(),
                 pred_boxes=pred_boxes_px.detach(),
                 anchor_xy=anchors * stride_t,
@@ -2612,9 +2659,18 @@ class DetectionLoss(nn.Module):
                 pred_is_logits=True,
                 pred_channel_first=True,
                 return_sparse_cls=True,
+                return_gt_idx=True,
+                object_row=object_row,
+                adds_label=adds_label,
             )
             norm = norm_align.sum().clamp(min=1.0)
-            pos_logits = cls_cat.gather(1, target_labels.unsqueeze(1)).squeeze(1).float()
+            if object_row is not None:
+                # The target of every label is norm_align, so the BCE needs the sum of the labels' logits
+                label_logits = cls_cat.gather(1, gt_labels.clamp(0, self.num_classes - 1).expand(-1, -1, cls_cat.shape[2]))
+                label_logits = sum_per_object(label_logits.float(), object_row, adds_label)
+                pos_logits = label_logits.gather(1, target_gt.unsqueeze(1)).squeeze(1)
+            else:
+                pos_logits = cls_cat.gather(1, target_labels.unsqueeze(1)).squeeze(1).float()
             if len(cls_outs) == 3:
                 neg_softplus = self._softplus_sum_fn(cls_outs[0], cls_outs[1], cls_outs[2])
             else:
@@ -3653,6 +3709,7 @@ class BaseDetDataset(Dataset):
         scale_min: float = 0.0,
         scale_max: float = 0.0,
         small_cp_priority: bool = False,
+        multi_label: bool = False,
         clean_scale_jitter: float = 0.0,
         translate_jitter: float = 0.1,
         gpu_augment: bool = True,
@@ -3679,6 +3736,7 @@ class BaseDetDataset(Dataset):
         self.scale_min = float(scale_min) if augment else 0.0
         self.scale_max = float(scale_max) if augment else 0.0
         self.small_cp_priority = bool(small_cp_priority) if augment else False
+        self.multi_label = bool(multi_label)
         self.clean_scale_jitter = clean_scale_jitter if augment else 0.0
         self.translate_jitter = translate_jitter if augment else 0.0
         self.hsv_aug = True if augment else False
@@ -3948,6 +4006,7 @@ class BaseDetDataset(Dataset):
                     img_np, boxes, labels, polys, pasted = copy_paste(
                         img_np, boxes, labels, polys, (d_img, d_boxes, d_labels, d_polys),
                         smallest_first=self.small_cp_priority,
+                        shared_boxes=self.multi_label,
                     )
             nh, nw = img_np.shape[:2]
             (x1, y1, x2, y2), (dx, dy) = mosaic_tile(slot, (xc, yc), (nw, nh), (2 * s, 2 * s))
@@ -4125,6 +4184,7 @@ class YOLODataset(BaseDetDataset):
         scale_min: float = 0.0,
         scale_max: float = 0.0,
         small_cp_priority: bool = False,
+        multi_label: bool = False,
         clean_scale_jitter: float = 0.0,
         translate_jitter: float = 0.1,
         gpu_augment: bool = True,
@@ -4135,6 +4195,7 @@ class YOLODataset(BaseDetDataset):
             mixup_prob=mixup_prob, copy_paste_prob=copy_paste_prob,
             scale_jitter=scale_jitter, scale_min=scale_min, scale_max=scale_max,
             small_cp_priority=small_cp_priority,
+            multi_label=multi_label,
             clean_scale_jitter=clean_scale_jitter, translate_jitter=translate_jitter,
             gpu_augment=gpu_augment, hwc_output=hwc_output,
         )
@@ -4191,6 +4252,7 @@ class COCODetDataset(BaseDetDataset):
         scale_min: float = 0.0,
         scale_max: float = 0.0,
         small_cp_priority: bool = False,
+        multi_label: bool = False,
         clean_scale_jitter: float = 0.0,
         translate_jitter: float = 0.1,
         filter_empty: bool = False,
@@ -4207,6 +4269,7 @@ class COCODetDataset(BaseDetDataset):
             mixup_prob=mixup_prob, copy_paste_prob=copy_paste_prob,
             scale_jitter=scale_jitter, scale_min=scale_min, scale_max=scale_max,
             small_cp_priority=small_cp_priority,
+            multi_label=multi_label,
             clean_scale_jitter=clean_scale_jitter, translate_jitter=translate_jitter,
             gpu_augment=gpu_augment, return_masks=return_masks, soft_masks=soft_masks,
             roi_mask_sz=roi_mask_sz, roi_mask_expand=roi_mask_expand,
@@ -6447,6 +6510,7 @@ def build_datasets(args: argparse.Namespace):
             scale_min=float(getattr(args, "scale_min", 0.0)),
             scale_max=float(getattr(args, "scale_max", 0.0)),
             small_cp_priority=bool(getattr(args, "small_cp_priority", False)),
+            multi_label=bool(getattr(args, "multi_label", False)),
             clean_scale_jitter=getattr(args, 'clean_scale_jitter', 0.0), translate_jitter=args.translate_jitter,
             filter_empty=True, gpu_augment=gpu_aug, ram_cache=args.ram_cache,
             return_masks=is_seg, soft_masks=soft_masks,
@@ -6472,6 +6536,7 @@ def build_datasets(args: argparse.Namespace):
             scale_min=float(getattr(args, "scale_min", 0.0)),
             scale_max=float(getattr(args, "scale_max", 0.0)),
             small_cp_priority=bool(getattr(args, "small_cp_priority", False)),
+            multi_label=bool(getattr(args, "multi_label", False)),
             clean_scale_jitter=getattr(args, "clean_scale_jitter", 0.0),
             translate_jitter=args.translate_jitter,
             gpu_augment=gpu_aug,
@@ -6499,6 +6564,7 @@ def build_datasets(args: argparse.Namespace):
             scale_min=float(getattr(args, "scale_min", 0.0)),
             scale_max=float(getattr(args, "scale_max", 0.0)),
             small_cp_priority=bool(getattr(args, "small_cp_priority", False)),
+            multi_label=bool(getattr(args, "multi_label", False)),
             clean_scale_jitter=getattr(args, 'clean_scale_jitter', 0.0), translate_jitter=args.translate_jitter,
             gpu_augment=gpu_aug, hwc_output=hwc_out,
         )
@@ -7339,6 +7405,7 @@ def run_train(args: argparse.Namespace) -> None:
                 nwd_weight=float(getattr(args, "nwd_weight", 0.0)),
                 tal_alpha=float(getattr(args, "tal_alpha", 0.5)),
                 tal_beta=float(getattr(args, "tal_beta", 6.0)),
+                multi_label=bool(getattr(args, "multi_label", False)),
             ).to(device)
 
         class _TeacherRawForward(nn.Module):
@@ -8688,6 +8755,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--vfl-gamma", type=float, default=2.0, help="Varifocal Loss negative gamma (default: 2.0)")
     p.add_argument("--l1-weight", type=float, default=0.75, help="Weight of the L1 loss on the box distances (default: 0.75)")
     p.add_argument("--small-p3-conflict", action="store_true", help="On stride-8 P3 anchor conflicts, prefer smallest overlapping GT box instead of highest IoU")
+    p.add_argument("--multi-label", action="store_true", help="Train several labels on one box: annotations with exactly the same box are one object (detection with --cls-loss bce)")
     p.add_argument("--small-box-boost", type=float, default=0.0, help="Inverse-size regression weight exponent clamp((32/short_side)^p, 1.0, 2.2) on box+L1 loss (0 = off)")
     p.add_argument("--nwd-weight", type=float, default=0.0, help="Blend weight for Normalized Wasserstein Distance inside box loss (0 = pure CIoU)")
     p.add_argument("--tal-alpha", type=float, default=0.5, help="TAL cls exponent alpha (default: 0.5)")
@@ -8829,7 +8897,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--run-name", type=str, default="libreyolo26-l", help="Subfolder inside --hf-repo")
     p.add_argument("--sync-interval", type=int, default=5, help="Sync checkpoints to HF Hub every N epochs")
 
-    return p.parse_args()
+    args = p.parse_args()
+    if args.multi_label and (args.task != "det" or args.cls_loss != "bce"):
+        p.error("--multi-label supports --task det with --cls-loss bce only")
+    return args
 
 
 def main() -> None:
